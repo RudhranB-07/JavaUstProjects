@@ -1,3 +1,97 @@
+### A. Workflow pattern
+Hybrid:
+- **Sequential:** `validate_application` → `extract_structured_data`
+- **Parallel:** `analyze_affordability` and `analyze_credit_history` → `merge_risk_profile`
+- **Router:** `classify_risk` → low / medium / high / more-info path
+- All paths → `generate_recommendation` → END
+
+### B. Business justification
+- Analysis only makes sense after the application is validated and extracted, so the setup is sequential.
+- Affordability and credit history use the same applicant data and don't depend on each other, so they run in parallel.
+- Each risk level needs different handling (automated recommendation, extra checks, human review), so a router decides the path.
+- Policy rules are plain Python so decisions are consistent and auditable. Gemini is only used once per applicant to write the explanation, and is skipped for more-info cases.
+
+### C. Nodes
+
+| Node | Responsibility |
+|---|---|
+| validate_application | Check mandatory fields and income |
+| extract_structured_data | Normalize values, apply defaults, simulate document extraction |
+| analyze_affordability | EMI, EMI-to-income, loan-to-income, affordability band |
+| analyze_credit_history | Credit history status |
+| merge_risk_profile | Combine both branches into hard flags, soft flags, data gaps, confidence |
+| classify_risk | Router - risk band and route |
+| low_risk_path | Automated recommendation |
+| medium_risk_path | Additional checks, suggested loan amount |
+| high_risk_path | Escalate to underwriter |
+| request_more_info | List missing documents |
+| generate_recommendation | Explainable recommendation (LLM or template) |
+
+### D. State
+
+| Type | Fields |
+|---|---|
+| Raw input | application, use_llm |
+| Derived | is_valid, missing_fields, applicant, income_status, bank_statement_status, affordability, credit_assessment, risk_profile |
+| Decisions | risk_band, route, route_reasons, path_result, recommendation, recommendation_source |
+| Audit | audit_log, errors |
+
+### E. Edges
+
+| From | To | Type |
+|---|---|---|
+| START | validate_application | Normal |
+| validate_application | extract_structured_data / request_more_info | Conditional |
+| extract_structured_data | analyze_affordability, analyze_credit_history | Fan-out |
+| both analysis nodes | merge_risk_profile | Fan-in |
+| merge_risk_profile | classify_risk | Normal |
+| classify_risk | low / medium / high / more-info path | Conditional (router) |
+| all paths | generate_recommendation | Normal |
+| generate_recommendation | END | Normal |
+
+### F. StateGraph
+
+```
+START
+  │
+validate_application ──── invalid ──────────────────┐
+  │ valid                                            │
+extract_structured_data                              │
+  ├──────────────────────┐                           │
+analyze_affordability  analyze_credit_history        │
+  └──────────┬───────────┘                           │
+merge_risk_profile                                   │
+  │                                                  │
+classify_risk (router)                               │
+  ├── low ────► low_risk_path ──────┐                │
+  ├── medium ─► medium_risk_path ───┤                │
+  ├── high ───► high_risk_path ─────┤                │
+  └── info ───► request_more_info ◄─┼────────────────┘
+                     │              │
+                     └──────────────┤
+                                    ▼
+                         generate_recommendation
+                                    │
+                                   END
+```
+
+### G. Failure / exception paths
+
+| Failure | Handling |
+|---|---|
+| Mandatory field missing or income not valid | Skip analysis, go to request_more_info |
+| Loan amount or credit history missing | Data gap → request_more_info (unless a hard flag makes it high risk) |
+| Income extracted but bank statement extraction fails | Continue with declared income, mark unverified, confidence low → medium_risk_path (re-request statements). Never auto-approved. |
+| Loan term or dependents missing | Default applied, confidence lowered |
+| One parallel branch crashes | That branch returns status failed, the other still runs, merge records a data gap |
+| Gemini per-minute limit | Wait and retry once |
+| Gemini daily quota / any LLM error | Template recommendation, no more API calls this session |
+
+### H. Why other patterns are not optimal
+- **Sequential only:** affordability and credit history would run one after another for no reason, and every application would follow the same path regardless of risk.
+- **Parallel only:** validation and extraction have to finish first, and the final action depends on the combined result, so not everything can run at once. There is also no way to send different cases down different paths.
+- **Router only:** the router needs the derived features (EMI ratio, credit status) to decide, so the analysis has to happen before routing.
+------------------------------
 %pip install -q langgraph langchain-core langchain-google-genai pandas
 
 
