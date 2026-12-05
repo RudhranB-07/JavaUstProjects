@@ -1,30 +1,641 @@
-Cell 1: Full pipeline in one function
-python
-def rag_answer(question, k=5):
-    docs = retrieve(question, k=k)                                  # retrieval system
-    context = "\n\n".join([doc["text"] for doc in docs])
-    return rag_chain.invoke({"context": context, "question": question})   # LLM generation
+%pip install -q langgraph langchain-core langchain-google-genai pandas
 
-The document processing (PDF to chunks to embeddings in ChromaDB) was done in Parts 1 and 2, so this function connects the retrieval and the LLM on top of it.
 
-Cell 2: Demonstrate multiple queries
-python
-demo_questions = [
-    "What is overfitting and how can we detect it?",
-    "How does the k-nearest neighbors algorithm make a prediction?",
-    "What is cross-validation?",
-]
+import os, time, json, getpass, operator
+from typing import TypedDict, Annotated
+import pandas as pd
+from langgraph.graph import StateGraph, START, END
 
-for q in demo_questions:
-    print("Question:", q)
-    print(rag_answer(q))
-    print("-" * 80)
-Cell 3: Real-time question answering
-python
-while True:
-    question = input("Your question (type 'exit' to stop): ")
-    if question.strip().lower() == "exit":
-        print("Goodbye!")
-        break
-    print(rag_answer(question))
-    print("-" * 80)
+USE_LLM = True
+MODEL_NAME = "gemini-3.6-flash"
+DATA_CANDIDATES = ["/content/LoanApprovalPrediction.csv",
+                   "LoanApprovalPrediction.csv",
+                   "../Requirements and Examples/LoanApprovalPrediction.csv"]
+DATA_PATH = next((p for p in DATA_CANDIDATES if os.path.exists(p)), DATA_CANDIDATES[0])
+
+MAX_LLM_RETRIES = 1
+RETRY_WAIT_SECONDS = 30
+PAUSE_BETWEEN_LLM_CASES = 6
+
+POLICY = {
+    "annual_interest_rate": 0.09,
+    "default_term_months": 360,
+    "emi_ratio_low_max": 0.35,
+    "emi_ratio_high_min": 0.50,
+    "loan_to_income_soft_max": 4.0,
+    "loan_to_income_hard_max": 8.0,
+    "min_total_monthly_income": 2000,
+    "high_dependents": 3,
+}
+MANDATORY_FIELDS = ["Loan_ID", "ApplicantIncome"]
+IMPORTANT_FIELDS = ["LoanAmount", "Credit_History", "Loan_Amount_Term"]
+
+llm = None
+if USE_LLM:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    os.environ["GEMINI_API_KEY"] = getpass.getpass("Enter your GEMINI API key: ")
+    llm = ChatGoogleGenerativeAI(model=MODEL_NAME, temperature=0, max_retries=1)
+
+------------------------------
+df = pd.read_csv(DATA_PATH)
+print(df.shape)
+print(df.isna().sum())
+df.head()
+------------------------------
+
+class LoanState(TypedDict, total=False):
+    application: dict
+    use_llm: bool
+    is_valid: bool
+    missing_fields: list
+    applicant: dict
+    income_status: str
+    bank_statement_status: str
+    affordability: dict
+    credit_assessment: dict
+    risk_profile: dict
+    risk_band: str
+    route: str
+    route_reasons: list
+    path_result: dict
+    recommendation: str
+    recommendation_source: str
+    audit_log: Annotated[list, operator.add]
+    errors: Annotated[list, operator.add]
+
+
+def is_missing(value):
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+def to_float(value):
+    if is_missing(value):
+        return None
+    try:
+        return float(str(value).replace("+", "").strip())
+    except ValueError:
+        return None
+
+def log(node, message):
+    return [f"[{node}] {message}"]
+
+def monthly_emi(principal, annual_rate, months):
+    r = annual_rate / 12
+    if months <= 0:
+        return None
+    if r == 0:
+        return principal / months
+    growth = (1 + r) ** months
+    return principal * r * growth / (growth - 1)
+
+def max_principal_for_emi(emi, annual_rate, months):
+    r = annual_rate / 12
+    if r == 0:
+        return emi * months
+    growth = (1 + r) ** months
+    return emi * (growth - 1) / (r * growth)
+
+--------------------------------------------------
+
+def validate_application(state: LoanState):
+    app = state.get("application") or {}
+    problems = [f for f in MANDATORY_FIELDS if is_missing(app.get(f))]
+
+    income = to_float(app.get("ApplicantIncome"))
+    co_income = to_float(app.get("CoapplicantIncome")) or 0.0
+    if not is_missing(app.get("ApplicantIncome")) and income is None:
+        problems.append("ApplicantIncome (not a valid number)")
+    elif income is not None and income + co_income <= 0:
+        problems.append("ApplicantIncome (total income must be greater than 0)")
+
+    missing_important = [f for f in IMPORTANT_FIELDS if is_missing(app.get(f))]
+    is_valid = len(problems) == 0
+
+    if is_valid:
+        msg = "Valid." + (f" Missing important fields: {missing_important}" if missing_important else "")
+    else:
+        msg = f"INVALID - missing/invalid mandatory fields: {problems}"
+
+    return {"is_valid": is_valid,
+            "missing_fields": problems + missing_important,
+            "audit_log": log("validate_application", msg)}
+
+
+def route_after_validation(state: LoanState):
+    return "valid" if state.get("is_valid") else "invalid"
+
+
+def extract_structured_data(state: LoanState):
+    app = state["application"]
+
+    term = to_float(app.get("Loan_Amount_Term"))
+    term_assumed = term is None or term <= 0
+    if term_assumed:
+        term = POLICY["default_term_months"]
+
+    loan_thousands = to_float(app.get("LoanAmount"))
+    dependents = to_float(app.get("Dependents"))
+
+    applicant = {
+        "loan_id": str(app.get("Loan_ID")),
+        "applicant_income": to_float(app.get("ApplicantIncome")),
+        "coapplicant_income": to_float(app.get("CoapplicantIncome")) or 0.0,
+        "loan_amount": loan_thousands * 1000 if loan_thousands is not None else None,
+        "term_months": int(term),
+        "term_assumed": term_assumed,
+        "credit_history": to_float(app.get("Credit_History")),
+        "dependents": int(dependents) if dependents is not None else 0,
+        "dependents_assumed": dependents is None,
+        "education": app.get("Education"),
+        "self_employed": app.get("Self_Employed"),
+        "property_area": app.get("Property_Area"),
+    }
+    applicant["total_income"] = applicant["applicant_income"] + applicant["coapplicant_income"]
+
+    income_status = "extracted"
+    bank_status = "failed" if app.get("simulate_bank_statement_failure") else "extracted"
+
+    msg = (f"Total monthly income {applicant['total_income']:.0f}, loan {applicant['loan_amount']}, "
+           f"term {applicant['term_months']}m{' (assumed)' if term_assumed else ''}, "
+           f"bank statement: {bank_status}")
+    return {"applicant": applicant,
+            "income_status": income_status,
+            "bank_statement_status": bank_status,
+            "audit_log": log("extract_structured_data", msg)}
+
+
+def analyze_affordability(state: LoanState):
+    node = "analyze_affordability"
+    try:
+        a = state["applicant"]
+        verified = state.get("bank_statement_status") == "extracted"
+
+        if a["loan_amount"] is None:
+            result = {"status": "insufficient_data", "reason": "Loan amount missing",
+                      "income_verified": verified}
+            return {"affordability": result, "audit_log": log(node, "Loan amount missing - cannot compute EMI")}
+
+        income = a["total_income"]
+        emi = monthly_emi(a["loan_amount"], POLICY["annual_interest_rate"], a["term_months"])
+        emi_ratio = emi / income
+        loan_to_income = a["loan_amount"] / (income * 12)
+
+        if emi_ratio <= POLICY["emi_ratio_low_max"]:
+            band = "comfortable"
+        elif emi_ratio <= POLICY["emi_ratio_high_min"]:
+            band = "stretched"
+        else:
+            band = "unaffordable"
+
+        result = {"status": "ok",
+                  "estimated_emi": round(emi, 2),
+                  "emi_to_income_ratio": round(emi_ratio, 3),
+                  "loan_to_annual_income": round(loan_to_income, 2),
+                  "affordability_band": band,
+                  "income_verified": verified}
+        return {"affordability": result,
+                "audit_log": log(node, f"EMI {emi:.0f} = {emi_ratio:.0%} of income -> {band}")}
+
+    except Exception as e:
+        return {"affordability": {"status": "failed", "reason": str(e)},
+                "errors": [f"{node}: {e}"],
+                "audit_log": log(node, f"FAILED: {e}")}
+
+
+def analyze_credit_history(state: LoanState):
+    node = "analyze_credit_history"
+    try:
+        ch = state["applicant"]["credit_history"]
+        if ch is None:
+            status, detail = "unknown", "No credit history record supplied"
+        elif ch >= 1:
+            status, detail = "meets_guidelines", "Credit history meets bank guidelines"
+        else:
+            status, detail = "does_not_meet", "Credit history does NOT meet bank guidelines"
+
+        result = {"status": status, "detail": detail,
+                  "limitations": "Dataset has no data on existing liabilities or bureau score"}
+        return {"credit_assessment": result, "audit_log": log(node, detail)}
+
+    except Exception as e:
+        return {"credit_assessment": {"status": "failed", "reason": str(e)},
+                "errors": [f"{node}: {e}"],
+                "audit_log": log(node, f"FAILED: {e}")}
+
+
+def merge_risk_profile(state: LoanState):
+    aff = state.get("affordability", {})
+    cr = state.get("credit_assessment", {})
+    a = state.get("applicant", {})
+    hard, soft, gaps, quality = [], [], [], []
+
+    if aff.get("status") in ("insufficient_data", "failed"):
+        gaps.append(f"Affordability not assessable: {aff.get('reason')}")
+    if cr.get("status") in ("unknown", "failed"):
+        gaps.append(f"Credit history not available: {cr.get('detail', cr.get('reason'))}")
+
+    if cr.get("status") == "does_not_meet":
+        hard.append("Credit history does not meet guidelines")
+    if aff.get("status") == "ok":
+        ratio, lti = aff["emi_to_income_ratio"], aff["loan_to_annual_income"]
+        if aff["affordability_band"] == "unaffordable":
+            hard.append(f"EMI is {ratio:.0%} of monthly income (limit {POLICY['emi_ratio_high_min']:.0%})")
+        elif aff["affordability_band"] == "stretched":
+            soft.append(f"EMI is {ratio:.0%} of monthly income (comfortable limit {POLICY['emi_ratio_low_max']:.0%})")
+        if lti > POLICY["loan_to_income_hard_max"]:
+            hard.append(f"Loan is {lti:.1f}x annual income")
+        elif lti > POLICY["loan_to_income_soft_max"]:
+            soft.append(f"Loan is {lti:.1f}x annual income")
+
+    if a.get("total_income") is not None and a["total_income"] < POLICY["min_total_monthly_income"]:
+        soft.append(f"Low total monthly income ({a['total_income']:.0f})")
+    if a.get("dependents", 0) >= POLICY["high_dependents"]:
+        soft.append(f"{a['dependents']}+ dependents")
+
+    if state.get("bank_statement_status") != "extracted":
+        quality.append("Bank-statement extraction failed - income is self-declared and unverified")
+    if a.get("term_assumed"):
+        quality.append(f"Loan term missing or invalid - assumed {POLICY['default_term_months']} months")
+    if a.get("dependents_assumed"):
+        quality.append("Dependents missing - assumed 0")
+
+    profile = {"hard_flags": hard, "soft_flags": soft, "data_gaps": gaps,
+               "data_quality_issues": quality,
+               "confidence": "low" if quality else "high"}
+    msg = f"hard={len(hard)} soft={len(soft)} gaps={len(gaps)} confidence={profile['confidence']}"
+    return {"risk_profile": profile, "audit_log": log("merge_risk_profile", msg)}
+
+
+def classify_risk(state: LoanState):
+    rp = state["risk_profile"]
+    if rp["hard_flags"]:
+        band, route, reasons = "high", "high_risk_path", rp["hard_flags"]
+    elif rp["data_gaps"]:
+        band, route, reasons = "needs_info", "request_more_info", rp["data_gaps"]
+    elif rp["soft_flags"] or rp["confidence"] == "low":
+        band, route, reasons = "medium", "medium_risk_path", rp["soft_flags"] + rp["data_quality_issues"]
+    else:
+        band, route, reasons = "low", "low_risk_path", ["All affordability and credit checks passed"]
+
+    return {"risk_band": band, "route": route, "route_reasons": reasons,
+            "audit_log": log("classify_risk", f"Routed to {route} ({band})")}
+
+
+def route_by_risk(state: LoanState):
+    return state["route"]
+-------------------------------------------------------------------
+
+def low_risk_path(state: LoanState):
+    result = {"decision_type": "automated_recommendation",
+              "proposed_action": "Recommend approval, subject to standard KYC and final credit-officer sign-off",
+              "requires_human_review": False,
+              "conditions": ["Standard KYC verification", "Signed loan agreement"]}
+    return {"path_result": result, "audit_log": log("low_risk_path", "Automated recommendation prepared")}
+
+
+def medium_risk_path(state: LoanState):
+    a, aff = state["applicant"], state.get("affordability", {})
+    checks = []
+    if state.get("bank_statement_status") != "extracted":
+        checks.append("Re-request the last 6 months of bank statements to verify income")
+    if a.get("term_assumed"):
+        checks.append("Confirm the requested loan term with the applicant")
+    if a.get("dependents", 0) >= POLICY["high_dependents"]:
+        checks.append("Review household expenses for dependents")
+    if a.get("total_income", 0) < POLICY["min_total_monthly_income"]:
+        checks.append("Consider a co-applicant or guarantor")
+
+    suggested = None
+    if aff.get("status") == "ok" and aff["affordability_band"] != "comfortable":
+        max_emi = POLICY["emi_ratio_low_max"] * a["total_income"]
+        suggested = round(max_principal_for_emi(max_emi, POLICY["annual_interest_rate"], a["term_months"]), -3)
+        checks.append(f"Offer a reduced loan of about {suggested:,.0f} (keeps EMI within 35% of income)")
+    if not checks:
+        checks.append("Verify employment and income documents")
+
+    result = {"decision_type": "conditional_pending_checks",
+              "proposed_action": "Conditional - complete additional checks before recommending",
+              "requires_human_review": False,
+              "additional_checks": checks,
+              "suggested_loan_amount": suggested}
+    return {"path_result": result, "audit_log": log("medium_risk_path", f"{len(checks)} additional checks listed")}
+
+
+def high_risk_path(state: LoanState):
+    result = {"decision_type": "human_escalation",
+              "proposed_action": "Escalate to a senior credit underwriter - no automated recommendation",
+              "requires_human_review": True,
+              "escalation_reasons": state.get("route_reasons", []),
+              "next_steps": ["Underwriter reviews the full credit bureau report",
+                             "Verify existing liabilities and repayment record",
+                             "Decide: decline, restructure, or approve with collateral / guarantor"]}
+    return {"path_result": result, "audit_log": log("high_risk_path", "Escalated for human review")}
+
+
+DOCUMENT_FOR_FIELD = {
+    "Loan_ID": "Application reference number",
+    "ApplicantIncome": "Proof of income (salary slips / income tax return)",
+    "LoanAmount": "Requested loan amount",
+    "Credit_History": "Credit bureau report or consent to pull one",
+    "Loan_Amount_Term": "Requested loan term",
+}
+
+def request_more_info(state: LoanState):
+    missing = state.get("missing_fields", [])
+    docs = []
+    for field in missing:
+        doc = DOCUMENT_FOR_FIELD.get(field.split(" ")[0], field)
+        if doc not in docs:
+            docs.append(doc)
+    reasons = state.get("route_reasons") or [f"Invalid application: {missing}"]
+
+    result = {"decision_type": "request_more_information",
+              "proposed_action": "Pause the application and request the missing information",
+              "requires_human_review": False,
+              "documents_requested": docs}
+    return {"path_result": result,
+            "route": "request_more_info",
+            "risk_band": state.get("risk_band") or "needs_info",
+            "route_reasons": reasons,
+            "audit_log": log("request_more_info", f"Requested: {docs}")}
+
+--------------------------------------
+
+LLM_CACHE = {}
+LLM_STATUS = {"attempts": 0, "quota_exhausted": False}
+
+
+def extract_text(response):
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type") == "text":
+                parts.append(p.get("text", ""))
+        return "\n".join(parts).strip()
+    return str(content).strip()
+
+
+def call_llm(prompt):
+    for attempt in range(MAX_LLM_RETRIES + 1):
+        try:
+            LLM_STATUS["attempts"] += 1
+            return extract_text(llm.invoke(prompt))
+        except Exception as e:
+            msg = str(e).lower()
+            is_quota = any(k in msg for k in ["429", "resource_exhausted", "quota", "rate limit", "rate_limit"])
+            is_daily = "per day" in msg or "perday" in msg
+            if is_quota and not is_daily and attempt < MAX_LLM_RETRIES:
+                print(f"Rate limited - waiting {RETRY_WAIT_SECONDS}s and retrying")
+                time.sleep(RETRY_WAIT_SECONDS)
+                continue
+            if is_quota:
+                LLM_STATUS["quota_exhausted"] = True
+            raise
+
+
+def build_facts(state):
+    a, aff, cr = state.get("applicant", {}), state.get("affordability", {}), state.get("credit_assessment", {})
+    pr, rp = state.get("path_result", {}), state.get("risk_profile", {})
+    return {
+        "loan_id": a.get("loan_id") or (state.get("application") or {}).get("Loan_ID"),
+        "total_monthly_income": a.get("total_income"),
+        "loan_amount": a.get("loan_amount"),
+        "term_months": a.get("term_months"),
+        "estimated_emi": aff.get("estimated_emi"),
+        "emi_to_income_ratio": aff.get("emi_to_income_ratio"),
+        "loan_to_annual_income": aff.get("loan_to_annual_income"),
+        "income_verified": aff.get("income_verified"),
+        "credit_history": cr.get("detail"),
+        "risk_band": state.get("risk_band"),
+        "route": state.get("route"),
+        "route_reasons": state.get("route_reasons"),
+        "confidence": rp.get("confidence"),
+        "proposed_action": pr.get("proposed_action"),
+        "checks_or_conditions": pr.get("additional_checks") or pr.get("conditions")
+                                or pr.get("next_steps") or pr.get("documents_requested"),
+        "suggested_loan_amount": pr.get("suggested_loan_amount"),
+    }
+
+
+def template_recommendation(state):
+    f = build_facts(state)
+    lines = [f"Recommendation: {f['proposed_action']}",
+             f"Risk band: {f['risk_band']} | Confidence: {f['confidence'] or 'n/a'}",
+             "Key reasons:"]
+    lines += [f"  - {r}" for r in (f["route_reasons"] or [])]
+    if f["estimated_emi"] is not None:
+        lines.append(f"Affordability: EMI {f['estimated_emi']:,.0f} = {f['emi_to_income_ratio']:.0%} of income; "
+                     f"loan = {f['loan_to_annual_income']}x annual income")
+    if f["checks_or_conditions"]:
+        lines.append("Next steps:")
+        lines += [f"  - {c}" for c in f["checks_or_conditions"]]
+    lines.append("Final decision rests with a credit officer.")
+    return "\n".join(lines)
+
+
+RECOMMENDATION_PROMPT = """You are a credit-risk assistant at a retail bank.
+Write an explainable loan recommendation for a credit officer using ONLY the facts below.
+Do not invent figures. Never give an unconditional approval, the final decision is made by a human.
+
+FACTS:
+{facts}
+
+Format (max 150 words):
+1. Recommendation: one line, consistent with the route "{route}"
+2. Key reasons: up to 3 bullets with the numbers
+3. Risks / data limitations: 1-2 bullets
+4. Next step for the credit officer: one line
+"""
+
+
+def generate_recommendation(state: LoanState):
+    node = "generate_recommendation"
+    route = state.get("route")
+    facts = build_facts(state)
+
+    skip_reason = None
+    if not state.get("use_llm"):
+        skip_reason = "LLM disabled for this run"
+    elif llm is None:
+        skip_reason = "LLM not initialised"
+    elif LLM_STATUS["quota_exhausted"]:
+        skip_reason = "API quota exhausted"
+    elif route == "request_more_info":
+        skip_reason = "More-info cases use the template"
+
+    if skip_reason:
+        return {"recommendation": template_recommendation(state), "recommendation_source": "template",
+                "audit_log": log(node, f"Template used - {skip_reason}")}
+
+    cache_key = (str(facts["loan_id"]), route, tuple(facts["route_reasons"] or []))
+    if cache_key in LLM_CACHE:
+        return {"recommendation": LLM_CACHE[cache_key], "recommendation_source": "cache",
+                "audit_log": log(node, "Served from cache")}
+
+    try:
+        prompt = RECOMMENDATION_PROMPT.format(facts=json.dumps(facts, indent=2, default=str), route=route)
+        text = call_llm(prompt)
+        if not text:
+            raise ValueError("Empty response from LLM")
+        LLM_CACHE[cache_key] = text
+        return {"recommendation": text, "recommendation_source": "llm",
+                "audit_log": log(node, "Generated by LLM")}
+    except Exception as e:
+        return {"recommendation": template_recommendation(state), "recommendation_source": "template_fallback",
+                "errors": [f"{node}: {type(e).__name__}: {str(e)[:200]}"],
+                "audit_log": log(node, "LLM failed - template used")}
+------------------
+
+builder = StateGraph(LoanState)
+
+builder.add_node("validate_application", validate_application)
+builder.add_node("extract_structured_data", extract_structured_data)
+builder.add_node("analyze_affordability", analyze_affordability)
+builder.add_node("analyze_credit_history", analyze_credit_history)
+builder.add_node("merge_risk_profile", merge_risk_profile)
+builder.add_node("classify_risk", classify_risk)
+builder.add_node("low_risk_path", low_risk_path)
+builder.add_node("medium_risk_path", medium_risk_path)
+builder.add_node("high_risk_path", high_risk_path)
+builder.add_node("request_more_info", request_more_info)
+builder.add_node("generate_recommendation", generate_recommendation)
+
+builder.add_edge(START, "validate_application")
+builder.add_conditional_edges("validate_application", route_after_validation,
+                              {"valid": "extract_structured_data", "invalid": "request_more_info"})
+
+builder.add_edge("extract_structured_data", "analyze_affordability")
+builder.add_edge("extract_structured_data", "analyze_credit_history")
+builder.add_edge(["analyze_affordability", "analyze_credit_history"], "merge_risk_profile")
+
+builder.add_edge("merge_risk_profile", "classify_risk")
+builder.add_conditional_edges("classify_risk", route_by_risk,
+                              {"low_risk_path": "low_risk_path",
+                               "medium_risk_path": "medium_risk_path",
+                               "high_risk_path": "high_risk_path",
+                               "request_more_info": "request_more_info"})
+
+for path in ["low_risk_path", "medium_risk_path", "high_risk_path", "request_more_info"]:
+    builder.add_edge(path, "generate_recommendation")
+builder.add_edge("generate_recommendation", END)
+
+workflow = builder.compile()
+
+from IPython.display import Image, display
+try:
+    display(Image(workflow.get_graph().draw_mermaid_png()))
+except Exception:
+    print(workflow.get_graph().draw_mermaid())
+==================================================================
+def row_to_application(row):
+    app = {}
+    for k, v in row.items():
+        if k == "Loan_Status":
+            continue
+        app[k] = None if is_missing(v) else (v.item() if hasattr(v, "item") else v)
+    return app
+
+
+def get_application(loan_id):
+    return row_to_application(df[df["Loan_ID"] == loan_id].iloc[0])
+
+
+def assess(application, use_llm=False):
+    return workflow.invoke({"application": application, "use_llm": use_llm, "audit_log": [], "errors": []})
+
+
+def print_report(res):
+    app = res.get("application") or {}
+    aff, cr, pr = res.get("affordability", {}), res.get("credit_assessment", {}), res.get("path_result", {})
+    print(f"Loan ID     : {app.get('Loan_ID')}")
+    print(f"Valid       : {res.get('is_valid')}")
+    print(f"Route       : {res.get('route')}  (risk band: {res.get('risk_band')})")
+    print("Reasons     :")
+    for r in res.get("route_reasons", []):
+        print(f"   - {r}")
+    if aff.get("status") == "ok":
+        print(f"Affordability: EMI {aff['estimated_emi']:,.0f} | EMI/income {aff['emi_to_income_ratio']:.0%} | "
+              f"loan/annual income {aff['loan_to_annual_income']}x | income verified: {aff['income_verified']}")
+    if cr:
+        print(f"Credit      : {cr.get('detail', cr.get('reason'))}")
+    print(f"Action      : {pr.get('proposed_action')}  | human review: {pr.get('requires_human_review')}")
+    print(f"\nRecommendation ({res.get('recommendation_source')}):")
+    print(res.get("recommendation"))
+    if res.get("errors"):
+        print("\nErrors:", res["errors"])
+-------------------------------------------------------------------
+
+batch = []
+for _, row in df.iterrows():
+    app = row_to_application(row)
+    res = assess(app, use_llm=False)
+    batch.append({"Loan_ID": app["Loan_ID"], "route": res.get("route"),
+                  "risk_band": res.get("risk_band"), "actual_status": row["Loan_Status"]})
+batch_df = pd.DataFrame(batch)
+
+print(batch_df["route"].value_counts())
+print(pd.crosstab(batch_df["route"], batch_df["actual_status"], normalize="index").round(2))
+------------------------------------------------------------
+
+def first_id(route):
+    match = batch_df[batch_df["route"] == route]
+    return None if match.empty else match.iloc[0]["Loan_ID"]
+
+demo_cases = []
+for label, route in [("Low risk", "low_risk_path"), ("Medium risk", "medium_risk_path"),
+                     ("High risk", "high_risk_path"), ("Missing information", "request_more_info")]:
+    lid = first_id(route)
+    if lid is not None:
+        demo_cases.append((label, get_application(lid)))
+
+lid = first_id("low_risk_path")
+if lid is not None:
+    app = get_application(lid)
+    app["simulate_bank_statement_failure"] = True
+    demo_cases.append(("Bank statement extraction failed", app))
+
+app = get_application(lid if lid is not None else df.iloc[0]["Loan_ID"])
+app["ApplicantIncome"] = None
+demo_cases.append(("Invalid application", app))
+
+demo_results = {}
+for i, (label, app) in enumerate(demo_cases):
+    print("=" * 80)
+    print(label)
+    print("=" * 80)
+    attempts_before = LLM_STATUS["attempts"]
+    res = assess(app, use_llm=USE_LLM)
+    print_report(res)
+    demo_results[label] = res
+    print()
+    if LLM_STATUS["attempts"] > attempts_before and i < len(demo_cases) - 1:
+        time.sleep(PAUSE_BETWEEN_LLM_CASES)
+
+print("LLM calls:", LLM_STATUS["attempts"], "| quota exhausted:", LLM_STATUS["quota_exhausted"])
+
+-------------------
+
+res = demo_results.get("Bank statement extraction failed") or next(iter(demo_results.values()))
+for entry in res["audit_log"]:
+    print(entry)
+print(json.dumps(res.get("risk_profile"), indent=2))
+
+--------------------------
+my_application = {
+    "Loan_ID": "CUSTOM001", "Gender": "Female", "Married": "No", "Dependents": 1,
+    "Education": "Graduate", "Self_Employed": "No",
+    "ApplicantIncome": 4500, "CoapplicantIncome": 0,
+    "LoanAmount": 200, "Loan_Amount_Term": 360, "Credit_History": 1, "Property_Area": "Urban",
+}
+print_report(assess(my_application, use_llm=False))
+----------------------------
+
