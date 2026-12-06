@@ -679,6 +679,29 @@ batch_df = pd.DataFrame(batch)
 print(batch_df["route"].value_counts())
 print(pd.crosstab(batch_df["route"], batch_df["actual_status"], normalize="index").round(2))
 ------------------------------------------------------------
+### Fairness check (0 API calls)
+Gender, Married, Property_Area, Education and Self_Employed are never used by any rule and never sent to Gemini. This cell checks the outcome anyway: it compares the share of each group routed to low risk and high risk. A gap of more than 10 percentage points in the low-risk share is flagged for review, because it can mean another factor (such as income) is acting as a proxy.
+-------------------------------------
+FAIRNESS_GAP_ALERT = 0.10
+groups = ["Gender", "Married", "Property_Area", "Education", "Self_Employed"]
+fair_df = batch_df.merge(df[["Loan_ID"] + groups], on="Loan_ID")
+
+rows = []
+for col in groups:
+    for value, grp in fair_df.groupby(col):
+        rows.append({"attribute": col, "group": value, "applications": len(grp),
+                     "low_risk_share": round((grp["route"] == "low_risk_path").mean(), 2),
+                     "high_risk_share": round((grp["route"] == "high_risk_path").mean(), 2)})
+fairness = pd.DataFrame(rows)
+print(fairness.to_string(index=False))
+
+print()
+for col in groups:
+    shares = fairness.loc[fairness["attribute"] == col, "low_risk_share"]
+    gap = round(shares.max() - shares.min(), 2)
+    status = "REVIEW" if gap > FAIRNESS_GAP_ALERT else "ok"
+    print(f"{col:<14} low-risk gap {gap:.0%}  -> {status}")
+---------------------------------------------------------
 
 def first_id(route):
     match = batch_df[batch_df["route"] == route]
