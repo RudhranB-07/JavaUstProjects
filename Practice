@@ -1,3 +1,133 @@
+LLM_CACHE = {}
+LLM_STATUS = {"attempts": 0, "quota_exhausted": False}
+
+
+def extract_text(response):
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type") == "text":
+                parts.append(p.get("text", ""))
+        return "\n".join(parts).strip()
+    return str(content).strip()
+
+
+def call_llm(prompt):
+    for attempt in range(MAX_LLM_RETRIES + 1):
+        try:
+            LLM_STATUS["attempts"] += 1
+            return extract_text(llm.invoke(prompt))
+        except Exception as e:
+            msg = str(e).lower()
+            is_quota = any(k in msg for k in ["429", "resource_exhausted", "quota", "rate limit", "rate_limit"])
+            is_daily = "per day" in msg or "perday" in msg
+            if is_quota and not is_daily and attempt < MAX_LLM_RETRIES:
+                print(f"Rate limited - waiting {RETRY_WAIT_SECONDS}s and retrying")
+                time.sleep(RETRY_WAIT_SECONDS)
+                continue
+            if is_quota:
+                LLM_STATUS["quota_exhausted"] = True
+            raise
+
+
+def build_facts(state):
+    a, aff, cr = state.get("applicant", {}), state.get("affordability", {}), state.get("credit_assessment", {})
+    pr, rp = state.get("path_result", {}), state.get("risk_profile", {})
+    return {
+        "total_monthly_income": a.get("total_income"),
+        "loan_amount": a.get("loan_amount"),
+        "term_months": a.get("term_months"),
+        "estimated_emi": aff.get("estimated_emi"),
+        "emi_to_income_ratio": aff.get("emi_to_income_ratio"),
+        "loan_to_annual_income": aff.get("loan_to_annual_income"),
+        "income_verified": aff.get("income_verified"),
+        "credit_history": cr.get("detail"),
+        "risk_band": state.get("risk_band"),
+        "route": state.get("route"),
+        "route_reasons": state.get("route_reasons"),
+        "confidence": rp.get("confidence"),
+        "proposed_action": pr.get("proposed_action"),
+        "assigned_to": state.get("assigned_to"),
+        "checks_or_conditions": pr.get("additional_checks") or pr.get("conditions")
+                                or pr.get("next_steps") or pr.get("documents_requested"),
+        "suggested_loan_amount": pr.get("suggested_loan_amount"),
+    }
+
+
+def template_recommendation(state):
+    f = build_facts(state)
+    lines = [f"Recommendation: {f['proposed_action']}",
+             f"Risk band: {f['risk_band']} | Confidence: {f['confidence'] or 'n/a'}",
+             "Key reasons:"]
+    lines += [f"  - {r}" for r in (f["route_reasons"] or [])]
+    if f["estimated_emi"] is not None:
+        lines.append(f"Affordability: EMI {f['estimated_emi']:,.0f} = {f['emi_to_income_ratio']:.0%} of income; "
+                     f"loan = {f['loan_to_annual_income']}x annual income")
+    if f["checks_or_conditions"]:
+        lines.append("Next steps:")
+        lines += [f"  - {c}" for c in f["checks_or_conditions"]]
+    lines.append("Final decision rests with a credit officer.")
+    return "\n".join(lines)
+
+
+RECOMMENDATION_PROMPT = """You are a credit-risk assistant at a retail bank.
+Write an explainable loan recommendation for a credit officer using ONLY the facts below.
+Do not invent figures. Never give an unconditional approval, the final decision is made by a human.
+
+FACTS:
+{facts}
+
+Format (max 150 words):
+1. Recommendation: one line, consistent with the route "{route}"
+2. Key reasons: up to 3 bullets with the numbers
+3. Risks / data limitations: 1-2 bullets
+4. Next step for the credit officer: one line
+"""
+
+
+def generate_recommendation(state: LoanState):
+    node = "generate_recommendation"
+    route = state.get("route")
+    facts = build_facts(state)
+
+    skip_reason = None
+    if not state.get("use_llm"):
+        skip_reason = "LLM disabled for this run"
+    elif llm is None:
+        skip_reason = "LLM not initialised"
+    elif LLM_STATUS["quota_exhausted"]:
+        skip_reason = "API quota exhausted"
+    elif route == "request_more_info":
+        skip_reason = "More-info cases use the template"
+
+    if skip_reason:
+        return {"recommendation": template_recommendation(state), "recommendation_source": "template",
+                "audit_log": log(node, f"Template used - {skip_reason}")}
+
+    loan_id = str((state.get("application") or {}).get("Loan_ID"))
+    cache_key = (loan_id, route, tuple(facts["route_reasons"] or []))
+    if cache_key in LLM_CACHE:
+        return {"recommendation": LLM_CACHE[cache_key], "recommendation_source": "cache",
+                "audit_log": log(node, "Served from cache")}
+
+    try:
+        prompt = RECOMMENDATION_PROMPT.format(facts=json.dumps(facts, indent=2, default=str), route=route)
+        text = call_llm(prompt)
+        if not text:
+            raise ValueError("Empty response from LLM")
+        LLM_CACHE[cache_key] = text
+        return {"recommendation": text, "recommendation_source": "llm",
+                "audit_log": log(node, "Generated by LLM")}
+    except Exception as e:
+        return {"recommendation": template_recommendation(state), "recommendation_source": "template_fallback",
+                "errors": [f"{node}: {type(e).__name__}: {str(e)[:200]}"],
+                "audit_log": log(node, "LLM failed - template used")}
+-----------------
 def first_id(route):
     match = batch_df[batch_df["route"] == route]
     return None if match.empty else match.iloc[0]["Loan_ID"]
