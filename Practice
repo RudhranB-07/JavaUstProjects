@@ -1,3 +1,39 @@
+def first_id(route):
+    match = batch_df[batch_df["route"] == route]
+    return None if match.empty else match.iloc[0]["Loan_ID"]
+
+demo_cases = []
+for label, route in [("Low risk", "low_risk_path"), ("Medium risk", "medium_risk_path"),
+                     ("High risk", "high_risk_path"), ("Missing information", "request_more_info")]:
+    lid = first_id(route)
+    if lid is not None:
+        demo_cases.append((label, get_application(lid)))
+
+lid = first_id("low_risk_path")
+if lid is not None:
+    app = get_application(lid)
+    app["simulate_bank_statement_failure"] = True
+    demo_cases.append(("Bank statement extraction failed", app))
+
+app = get_application(lid if lid is not None else df.iloc[0]["Loan_ID"])
+app["ApplicantIncome"] = None
+demo_cases.append(("Invalid application", app))
+
+demo_results = {}
+for i, (label, app) in enumerate(demo_cases):
+    print("=" * 80)
+    print(label)
+    print("=" * 80)
+    attempts_before = LLM_STATUS["attempts"]
+    res = assess(app, use_llm=USE_LLM)
+    print_report(res)
+    demo_results[label] = res
+    print()
+    if LLM_STATUS["attempts"] > attempts_before and i < len(demo_cases) - 1:
+        time.sleep(PAUSE_BETWEEN_LLM_CASES)
+
+print("LLM calls:", LLM_STATUS["attempts"], "| quota exhausted:", LLM_STATUS["quota_exhausted"])
+=---------------------
 ### A. Workflow pattern
 Hybrid:
 - **Sequential:** `validate_application` → `extract_structured_data`
